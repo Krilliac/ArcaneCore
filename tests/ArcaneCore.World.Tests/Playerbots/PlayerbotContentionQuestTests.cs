@@ -11,6 +11,7 @@ using ArcaneCore.Kernel.Items;
 using ArcaneCore.Kernel.WorldData.Creatures;
 using ArcaneCore.Kernel.WorldData.Loot;
 using ArcaneCore.Protocol;
+using ArcaneCore.TestSupport;
 using ArcaneCore.World.Creatures;
 using ArcaneCore.World.GameObjects;
 using ArcaneCore.World.Net;
@@ -232,10 +233,13 @@ public sealed class PlayerbotContentionQuestTests
 
     private sealed class Quest : IAsyncDisposable
     {
-        private Quest(WorldTestHost host, WorldSession bot)
+        private readonly TempSqliteDatabase _database;
+
+        private Quest(WorldTestHost host, WorldSession bot, TempSqliteDatabase database)
         {
             Host = host;
             Bot = bot;
+            _database = database;
         }
 
         public WorldTestHost Host { get; }
@@ -253,27 +257,54 @@ public sealed class PlayerbotContentionQuestTests
 
         public static async Task<Quest> StartAsync(QuestInteractionFixture fixture)
         {
-            string databasePath = Path.Combine(Path.GetTempPath(), "arcane-playerbot-contention-" + Guid.NewGuid().ToString("N") + ".db");
-            IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            TempSqliteDatabase database = new("arcane-playerbot-contention-");
+            WorldTestHost? host = null;
+            WorldSession? bot = null;
+            try
             {
-                ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = "Data Source=" + databasePath,
-            }).Build();
-            await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
-                await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
-            QuestInteractionTestServices.Current.Value = fixture;
-            WorldTestHost host;
-            try { host = WorldTestHost.Start(configureServices: services => services.AddCharacterDatabase(configuration)); }
-            finally { QuestInteractionTestServices.Current.Value = null; }
-            WorldSession bot = await PlayerbotMovementControlTests.EnterAsync(host);
-            await host.WaitForWorldAsync(() => bot.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "questgiver visibility");
-            return new Quest(host, bot);
+                IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = database.ConnectionString,
+                }).Build();
+                await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
+                    await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
+                QuestInteractionTestServices.Current.Value = fixture;
+                try { host = WorldTestHost.Start(configureServices: services => services.AddCharacterDatabase(configuration)); }
+                finally { QuestInteractionTestServices.Current.Value = null; }
+                bot = await PlayerbotMovementControlTests.EnterAsync(host);
+                await host.WaitForWorldAsync(() => bot.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "questgiver visibility");
+                return new Quest(host, bot, database);
+            }
+            catch
+            {
+                try
+                {
+                    if (bot is not null)
+                    {
+                        bot.Kick();
+                        await bot.ManagedClosed.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+
+                    if (host is not null) await host.DisposeAsync();
+                }
+                catch (Exception)
+                {
+                    // keep the start failure; a cleanup fault here would hide it
+                }
+                finally { database.Dispose(); }
+                throw;
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
-            Bot.Kick();
-            await Bot.ManagedClosed;
-            await Host.DisposeAsync();
+            try
+            {
+                Bot.Kick();
+                await Bot.ManagedClosed;
+                await Host.DisposeAsync();
+            }
+            finally { _database.Dispose(); }
         }
     }
 }

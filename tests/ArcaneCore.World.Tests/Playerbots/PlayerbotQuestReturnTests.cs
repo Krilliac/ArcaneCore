@@ -12,6 +12,7 @@ using ArcaneCore.Kernel.Characters;
 using ArcaneCore.Kernel.Quests;
 using ArcaneCore.Kernel.WorldData.Creatures;
 using ArcaneCore.Protocol;
+using ArcaneCore.TestSupport;
 using ArcaneCore.World.Features;
 using ArcaneCore.World.Net;
 using ArcaneCore.World.Handlers;
@@ -457,7 +458,7 @@ public sealed partial class PlayerbotQuestReturnTests
     private const uint DistractorEntry = 900013;
     private const uint DistractorSpawn = 900030;
 
-    private sealed class ReturnFixture(WorldTestHost host, WorldSession session) : IAsyncDisposable
+    private sealed class ReturnFixture(WorldTestHost host, WorldSession session, TempSqliteDatabase database) : IAsyncDisposable
     {
         internal WorldTestHost Host => host;
         internal WorldSession Session => session;
@@ -466,34 +467,58 @@ public sealed partial class PlayerbotQuestReturnTests
         internal static async Task<ReturnFixture> CreateAsync(bool farGiver, bool secondEnder = false, bool manualClock = false, bool distractor = false)
         {
             var original = new QuestInteractionFixture();
-            string db = Path.Combine(Path.GetTempPath(), "arcane-return-" + Guid.NewGuid().ToString("N") + ".db");
-            IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            { ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = "Data Source=" + db }).Build();
-            await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
-                await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
-            QuestInteractionTestServices.Current.Value = original;
-            WorldTestHost host;
+            TempSqliteDatabase database = new("arcane-return-");
+            WorldTestHost? host = null;
+            WorldSession? session = null;
             try
             {
-                host = WorldTestHost.Start(configureServices: services =>
+                IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                { ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = database.ConnectionString }).Build();
+                await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
+                    await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
+                QuestInteractionTestServices.Current.Value = original;
+                try
                 {
-                    services.AddCharacterDatabase(configuration);
-                    if (manualClock) services.AddSingleton<IWorldFeature, ManualReturnClock>();
-                    if (farGiver) services.AddSingleton<ICreatureDataStore>(new FarGiverStore(original, secondEnder));
-                    if (distractor) services.AddSingleton<IQuestContentStore>(new DistractorQuests(original));
+                    host = WorldTestHost.Start(configureServices: services =>
+                    {
+                        services.AddCharacterDatabase(configuration);
+                        if (manualClock) services.AddSingleton<IWorldFeature, ManualReturnClock>();
+                        if (farGiver) services.AddSingleton<ICreatureDataStore>(new FarGiverStore(original, secondEnder));
+                        if (distractor) services.AddSingleton<IQuestContentStore>(new DistractorQuests(original));
+                    });
+                }
+                finally { QuestInteractionTestServices.Current.Value = null; }
+                WorldTestHost startedHost = host;
+                WorldSession startedSession = session = await PlayerbotMovementControlTests.EnterAsync(startedHost);
+                await startedHost.World.InvokeAsync(() =>
+                {
+                    var giver = (Creature)startedSession.Player!.Map!.FindObject(QuestInteractionFixture.Guid)!;
+                    giver.SetPosition(startedSession.Player.X + 1, startedSession.Player.Y, startedSession.Player.Z, 0);
+                    startedHost.WorldServices.GetRequiredService<QuestNpcFeature>().Options.OrdinaryRewardQuestIds = [QuestInteractionFixture.QuestId];
+                    return true;
                 });
+                await startedHost.WaitForWorldAsync(() => startedSession.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "return fixture giver visibility");
+                return new ReturnFixture(startedHost, startedSession, database);
             }
-            finally { QuestInteractionTestServices.Current.Value = null; }
-            WorldSession session = await PlayerbotMovementControlTests.EnterAsync(host);
-            await host.World.InvokeAsync(() =>
+            catch
             {
-                var giver = (Creature)session.Player!.Map!.FindObject(QuestInteractionFixture.Guid)!;
-                giver.SetPosition(session.Player.X + 1, session.Player.Y, session.Player.Z, 0);
-                host.WorldServices.GetRequiredService<QuestNpcFeature>().Options.OrdinaryRewardQuestIds = [QuestInteractionFixture.QuestId];
-                return true;
-            });
-            await host.WaitForWorldAsync(() => session.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "return fixture giver visibility");
-            return new ReturnFixture(host, session);
+                try
+                {
+                    if (session is not null)
+                    {
+                        session.Kick();
+                        await session.ManagedClosed.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+
+                    if (host is not null) await host.DisposeAsync();
+                }
+                catch (Exception)
+                {
+                    // keep the start failure; a cleanup fault here would hide it
+                }
+                finally { database.Dispose(); }
+                throw;
+            }
         }
 
         internal async Task AcceptAndCompleteAsync(bool complete = true)
@@ -533,7 +558,10 @@ public sealed partial class PlayerbotQuestReturnTests
         }
 
         public async ValueTask DisposeAsync()
-        { session.Kick(); await session.ManagedClosed; await host.DisposeAsync(); }
+        {
+            try { session.Kick(); await session.ManagedClosed; await host.DisposeAsync(); }
+            finally { database.Dispose(); }
+        }
     }
 
     private sealed class DistractorQuests(QuestInteractionFixture original) : IQuestContentStore

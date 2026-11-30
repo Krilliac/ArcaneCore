@@ -11,6 +11,7 @@ using ArcaneCore.Kernel.Quests;
 using ArcaneCore.Game.Teleport;
 using ArcaneCore.Kernel.WorldData.Creatures;
 using ArcaneCore.Protocol;
+using ArcaneCore.TestSupport;
 using ArcaneCore.World.Features;
 using ArcaneCore.World.Handlers;
 using ArcaneCore.World.Net;
@@ -241,10 +242,13 @@ public sealed class QuestGoalJourneyTests
 
     private sealed class JourneyHost : IAsyncDisposable
     {
-        private JourneyHost(WorldTestHost host, WorldSession session)
+        private readonly TempSqliteDatabase _database;
+
+        private JourneyHost(WorldTestHost host, WorldSession session, TempSqliteDatabase database)
         {
             this.Host = host;
             Session = session;
+            _database = database;
         }
 
         public WorldTestHost Host { get; }
@@ -258,28 +262,51 @@ public sealed class QuestGoalJourneyTests
         public static async Task<JourneyHost> StartAsync(IPlayerbotTravel travel, bool manualClock, params CreatureSpawn[] enders)
         {
             var fixture = new QuestInteractionFixture { EnderSpawns = enders };
-            string databasePath = Path.Combine(Path.GetTempPath(), "arcane-playerbot-quest-journey-" + Guid.NewGuid().ToString("N") + ".db");
-            IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = "Data Source=" + databasePath,
-            }).Build();
-            await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
-                await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
-            QuestInteractionTestServices.Current.Value = fixture;
-            WorldTestHost host;
+            TempSqliteDatabase database = new("arcane-playerbot-quest-journey-");
+            WorldTestHost? host = null;
+            WorldSession? session = null;
             try
             {
-                host = WorldTestHost.Start(configureServices: services =>
+                IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    services.AddCharacterDatabase(configuration);
-                    services.AddSingleton(travel);
-                    if (manualClock) services.AddSingleton<IWorldFeature, ManualClock>();
-                });
+                    ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = database.ConnectionString,
+                }).Build();
+                await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
+                    await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
+                QuestInteractionTestServices.Current.Value = fixture;
+                try
+                {
+                    host = WorldTestHost.Start(configureServices: services =>
+                    {
+                        services.AddCharacterDatabase(configuration);
+                        services.AddSingleton(travel);
+                        if (manualClock) services.AddSingleton<IWorldFeature, ManualClock>();
+                    });
+                }
+                finally { QuestInteractionTestServices.Current.Value = null; }
+                session = await PlayerbotMovementControlTests.EnterAsync(host);
+                await host.WaitForWorldAsync(() => session.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "managed questgiver visibility");
+                return new JourneyHost(host, session, database);
             }
-            finally { QuestInteractionTestServices.Current.Value = null; }
-            WorldSession session = await PlayerbotMovementControlTests.EnterAsync(host);
-            await host.WaitForWorldAsync(() => session.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "managed questgiver visibility");
-            return new JourneyHost(host, session);
+            catch
+            {
+                try
+                {
+                    if (session is not null)
+                    {
+                        session.Kick();
+                        await session.ManagedClosed.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+
+                    if (host is not null) await host.DisposeAsync();
+                }
+                catch (Exception)
+                {
+                    // keep the start failure; a cleanup fault here would hide it
+                }
+                finally { database.Dispose(); }
+                throw;
+            }
         }
 
         public Task<T> OnWorldAsync<T>(Func<T> action) => Host.OnWorldAsync(action);
@@ -320,9 +347,13 @@ public sealed class QuestGoalJourneyTests
 
         public async ValueTask DisposeAsync()
         {
-            Session.Kick();
-            await Session.ManagedClosed;
-            await Host.DisposeAsync();
+            try
+            {
+                Session.Kick();
+                await Session.ManagedClosed;
+                await Host.DisposeAsync();
+            }
+            finally { _database.Dispose(); }
         }
 
         private sealed class ManualClock : IWorldFeature

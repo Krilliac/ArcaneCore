@@ -127,16 +127,21 @@ $short = $sha.Substring(0, 12)
 $runId = "$short-$(Get-Date -Format yyyyMMddHHmmss)-$PID"
 $stagesSrc = Join-Path $PSScriptRoot 'test-stages.sh'
 if (-not (Test-Path $stagesSrc)) { throw "missing $stagesSrc (copy of the repository's tools/ops/ci/test-stages.sh)" }
+# A killed run never reaches its finally blocks: sweep this script's own tar/sh artefacts older than 12 hours (each tar is ~100 MB).
+Get-ChildItem -Path $env:TEMP -Filter 'arcanecore-ci-*' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -in '.tar', '.sh' -and $_.LastWriteTime -lt (Get-Date).AddHours(-12) } |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 $tar = Join-Path $env:TEMP "arcanecore-ci-$runId.tar"
-git -C $Repo archive --format=tar -o $tar $sha
-if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
+try {
+    git -C $Repo archive --format=tar -o $tar $sha
+    if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
 
-# Node1's OpenSSH DefaultShell is cmd (found 2026-10-22): cmd acts on | < > & even inside quoted strings, so no remote
-# command may contain shell metacharacters. mkdir works under cmd and PowerShell alike; "already exists" is expected.
-& $ssh @sshOpts $NodeHost 'mkdir C:\NewBuild\arcanecore-ci' 2>$null
-& $scp @opts $tar "${NodeHost}:C:/NewBuild/arcanecore-ci/$runId.tar"
-if ($LASTEXITCODE -ne 0) { throw 'scp failed' }
-Remove-Item $tar
+    # Node1's OpenSSH DefaultShell is cmd (found 2026-10-22): cmd acts on | < > & even inside quoted strings, so no remote
+    # command may contain shell metacharacters. mkdir works under cmd and PowerShell alike; "already exists" is expected.
+    & $ssh @sshOpts $NodeHost 'mkdir C:\NewBuild\arcanecore-ci' 2>$null
+    & $scp @opts $tar "${NodeHost}:C:/NewBuild/arcanecore-ci/$runId.tar"
+    if ($LASTEXITCODE -ne 0) { throw 'scp failed' }
+} finally { Remove-Item -LiteralPath $tar -ErrorAction SilentlyContinue }
 
 # 'pwsh -File ... -Suites Game,World' arrives as ONE string 'Game,World': split on commas and spaces.
 $Suites = if ($BuildOnly) { @() } else { @($Suites | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ }) }
@@ -207,14 +212,15 @@ exit `$fail
 # Ship the scripts as files (LF endings) and run them by path: the old `echo <b64> | base64 -d | bash` broke once the node's
 # ssh shell became cmd, which ran `base64` itself. A CRLF line makes Linux bash fail ("set: -\r: invalid option").
 $sh = Join-Path $env:TEMP "arcanecore-ci-$runId.sh"
-[IO.File]::WriteAllText($sh, ($bash -replace "`r", ''), [Text.UTF8Encoding]::new($false))
 $stagesTmp = Join-Path $env:TEMP "arcanecore-ci-$runId-stages.sh"
-[IO.File]::WriteAllText($stagesTmp, ([IO.File]::ReadAllText($stagesSrc) -replace "`r", ''), [Text.UTF8Encoding]::new($false))
-& $scp @opts $sh "${NodeHost}:C:/NewBuild/arcanecore-ci/$runId.sh"
-if ($LASTEXITCODE -ne 0) { throw 'scp of the CI script failed' }
-& $scp @opts $stagesTmp "${NodeHost}:C:/NewBuild/arcanecore-ci/$runId-stages.sh"
-if ($LASTEXITCODE -ne 0) { throw 'scp of test-stages.sh failed' }
-Remove-Item $sh, $stagesTmp
+try {
+    [IO.File]::WriteAllText($sh, ($bash -replace "`r", ''), [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($stagesTmp, ([IO.File]::ReadAllText($stagesSrc) -replace "`r", ''), [Text.UTF8Encoding]::new($false))
+    & $scp @opts $sh "${NodeHost}:C:/NewBuild/arcanecore-ci/$runId.sh"
+    if ($LASTEXITCODE -ne 0) { throw 'scp of the CI script failed' }
+    & $scp @opts $stagesTmp "${NodeHost}:C:/NewBuild/arcanecore-ci/$runId-stages.sh"
+    if ($LASTEXITCODE -ne 0) { throw 'scp of test-stages.sh failed' }
+} finally { Remove-Item -LiteralPath $sh, $stagesTmp -ErrorAction SilentlyContinue }
 $flaky = [Collections.Generic.List[string]]::new()
 & $ssh @sshOpts $NodeHost "wsl -d Ubuntu-24.04 -u root -e bash /mnt/c/NewBuild/arcanecore-ci/$runId.sh" 2>&1 | ForEach-Object {
     $line = "$_" -replace "`0", ''
