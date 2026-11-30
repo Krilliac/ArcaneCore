@@ -15,6 +15,7 @@ using ArcaneCore.Kernel.WorldData.Creatures;
 using ArcaneCore.Kernel.WorldData.GameObjects;
 using ArcaneCore.Kernel.WorldData.Loot;
 using ArcaneCore.Data.Content.Spells;
+using ArcaneCore.TestSupport;
 using ArcaneCore.World.Economy;
 using ArcaneCore.World.Features;
 using ArcaneCore.World.GameObjects;
@@ -38,10 +39,10 @@ namespace ArcaneCore.World.Tests.Playerbots.Scenarios;
 /// </summary>
 internal sealed class ScenarioTestWorld : IAsyncDisposable
 {
-    private readonly string _database;
+    private readonly TempSqliteDatabase _database;
     private readonly ConcurrentDictionary<string, WorldTestClient> _prepared = new(StringComparer.OrdinalIgnoreCase);
 
-    private ScenarioTestWorld(WorldTestHost host, ScenarioTimeProvider time, string database)
+    private ScenarioTestWorld(WorldTestHost host, ScenarioTimeProvider time, TempSqliteDatabase database)
     {
         Host = host;
         Time = time;
@@ -90,34 +91,60 @@ internal sealed class ScenarioTestWorld : IAsyncDisposable
     /// <param name="configureRuntime">World runtime options (for example terrain data under <c>Maps.DataDirectory</c>).</param>
     public static async Task<ScenarioTestWorld> StartAsync(Action<IServiceCollection>? configure = null, Action<WorldRuntimeOptions>? configureRuntime = null)
     {
-        string database = Path.Combine(Path.GetTempPath(), "arcane-scenario-" + Guid.NewGuid().ToString("N") + ".db");
-        IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        TempSqliteDatabase database = new("arcane-scenario-", pooling: false);
+        WorldTestHost? host = null;
+        ScenarioTestWorld? world = null;
+        try
         {
-            ["Database:Provider"] = "Sqlite",
-            ["Database:ConnectionString"] = "Data Source=" + database + ";Pooling=False",
-        }).Build();
-        await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
-        {
-            await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
-        }
-
-        var time = new ScenarioTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
-        WorldTestHost host = WorldTestHost.Start(configure: configureRuntime, configureServices: services =>
-        {
-            services.AddCharacterDatabase(configuration);
-            services.AddSingleton<TimeProvider>(time);
-            services.AddSingleton<IWorldFeature, ManualClockFeature>();
-            services.AddSingleton<IManagedPlayerbotProvisionStore>(sp => new MemoryProvisionStore(sp.GetRequiredService<IAccountStore>()));
-            services.AddSingleton<IOptions<PlayerbotOptions>>(Options.Create(new PlayerbotOptions
+            IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             {
-                Enabled = true, MaxBots = 8, AllowedMaps = [0, 1], Scenarios = { Enabled = true },
-            }));
-            ScenarioTestContent.Register(services);
-            configure?.Invoke(services);
-        });
-        var world = new ScenarioTestWorld(host, time, database);
-        await world.Bots.StartupAsync(default);
-        return world;
+                ["Database:Provider"] = "Sqlite",
+                ["Database:ConnectionString"] = database.ConnectionString,
+            }).Build();
+            await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
+            {
+                await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
+            }
+
+            var time = new ScenarioTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
+            host = WorldTestHost.Start(configure: configureRuntime, configureServices: services =>
+            {
+                services.AddCharacterDatabase(configuration);
+                services.AddSingleton<TimeProvider>(time);
+                services.AddSingleton<IWorldFeature, ManualClockFeature>();
+                services.AddSingleton<IManagedPlayerbotProvisionStore>(sp => new MemoryProvisionStore(sp.GetRequiredService<IAccountStore>()));
+                services.AddSingleton<IOptions<PlayerbotOptions>>(Options.Create(new PlayerbotOptions
+                {
+                    Enabled = true, MaxBots = 8, AllowedMaps = [0, 1], Scenarios = { Enabled = true },
+                }));
+                ScenarioTestContent.Register(services);
+                configure?.Invoke(services);
+            });
+            world = new ScenarioTestWorld(host, time, database);
+            await world.Bots.StartupAsync(default);
+            return world;
+        }
+        catch
+        {
+            try
+            {
+                if (world is not null)
+                {
+                    await world.DisposeAsync();
+                }
+                else if (host is not null)
+                {
+                    await host.DisposeAsync();
+                }
+            }
+            catch (Exception)
+            {
+                // keep the start failure; a cleanup fault here would hide it
+            }
+            finally { database.Dispose(); }
+
+            throw;
+        }
     }
 
     public Task<ScenarioReport> RunAsync(IPlayerbotScenario scenario, ScenarioRunOptions? options = null)
@@ -231,14 +258,13 @@ internal sealed class ScenarioTestWorld : IAsyncDisposable
         {
             // One throwing client dispose must not skip the bot and host teardown.
             await Bots.ShutdownBeforeWorldStopAsync();
-            await Host.DisposeAsync();
             try
             {
-                File.Delete(_database);
+                await Host.DisposeAsync();
             }
-            catch (IOException)
+            finally
             {
-                // A pooled handle may still be closing; the temp file is harmless.
+                _database.Dispose();
             }
         }
     }

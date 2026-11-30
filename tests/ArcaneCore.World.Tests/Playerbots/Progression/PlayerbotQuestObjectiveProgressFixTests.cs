@@ -13,6 +13,7 @@ using ArcaneCore.Kernel.Quests;
 using ArcaneCore.Kernel.WorldData.Creatures;
 using ArcaneCore.Kernel.WorldData.Loot;
 using ArcaneCore.Protocol;
+using ArcaneCore.TestSupport;
 using ArcaneCore.World.Creatures;
 using ArcaneCore.World.Features;
 using ArcaneCore.World.GameObjects;
@@ -288,10 +289,13 @@ public sealed class PlayerbotQuestObjectiveProgressFixTests
 
     private sealed class ObjectiveTestHost : IAsyncDisposable
     {
-        private ObjectiveTestHost(WorldTestHost host, WorldSession session)
+        private readonly TempSqliteDatabase _database;
+
+        private ObjectiveTestHost(WorldTestHost host, WorldSession session, TempSqliteDatabase database)
         {
             Host = host;
             Session = session;
+            _database = database;
         }
 
         public WorldTestHost Host { get; }
@@ -301,85 +305,108 @@ public sealed class PlayerbotQuestObjectiveProgressFixTests
         public static async Task<ObjectiveTestHost> StartDamnedQuestAsync(bool manualClock = false)
         {
             var fixture = new QuestInteractionFixture();
-            string databasePath = Path.Combine(Path.GetTempPath(), "arcane-playerbot-objfix-" + Guid.NewGuid().ToString("N") + ".db");
-            IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["Database:Provider"] = "Sqlite",
-                ["Database:ConnectionString"] = "Data Source=" + databasePath,
-            }).Build();
-            await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
-                await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
-
-            QuestInteractionTestServices.Current.Value = fixture;
-            WorldTestHost host;
+            TempSqliteDatabase database = new("arcane-playerbot-objfix-");
+            WorldTestHost? host = null;
+            WorldSession? session = null;
             try
             {
-                host = WorldTestHost.Start(configureServices: services =>
+                IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    services.AddCharacterDatabase(configuration);
-                    if (manualClock) services.AddSingleton<IWorldFeature, ManualClock>();
+                    ["Database:Provider"] = "Sqlite",
+                    ["Database:ConnectionString"] = database.ConnectionString,
+                }).Build();
+                await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
+                    await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
+
+                QuestInteractionTestServices.Current.Value = fixture;
+                try
+                {
+                    host = WorldTestHost.Start(configureServices: services =>
+                    {
+                        services.AddCharacterDatabase(configuration);
+                        if (manualClock) services.AddSingleton<IWorldFeature, ManualClock>();
+                    });
+                }
+                finally
+                {
+                    QuestInteractionTestServices.Current.Value = null;
+                }
+
+                session = await PlayerbotMovementControlTests.EnterAsync(host);
+                await host.WaitForWorldAsync(() => session.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "questgiver visible");
+
+                await host.OnWorldAsync(() =>
+                {
+                    Player player = session.Player!;
+                    player.Level = 3;
+                    QuestNpcFeature feature = host.WorldServices.GetRequiredService<QuestNpcFeature>();
+
+                    var damnedTemplate = new QuestTemplate
+                    {
+                        Entry = DamnedQuestId,
+                        Method = 2,
+                        MinLevel = 1,
+                        QuestLevel = 2,
+                        Title = "The Damned",
+                        Details = "Collect Scavenger Paws and Duskbat Wings.",
+                        RequestItemsText = "Bring the paws and wings.",
+                        ReqItemId1 = ScavengerPawItem,
+                        ReqItemCount1 = 6,
+                        ReqItemId2 = DuskbatWingItem,
+                        ReqItemCount2 = 6,
+                    };
+
+                    feature.Services.ReplaceQuests(new QuestStore(new QuestContent(
+                        [damnedTemplate],
+                        [new CreatureQuestRelation { Id = QuestInteractionFixture.Entry, Quest = DamnedQuestId }],
+                        [new CreatureQuestRelation { Id = QuestInteractionFixture.Entry, Quest = DamnedQuestId }])));
+
+                    host.WorldServices.GetRequiredService<GameObjectLootFeature>().ReplaceLootContent(new LootContent(
+                        [
+                            (LootTableKind.Creature, new LootStoreRow(ScavengerEntry, ScavengerPawItem, 80f, 0, 1, 1)),
+                            (LootTableKind.Creature, new LootStoreRow(DuskbatEntry, DuskbatWingItem, 80f, 0, 1, 1)),
+                        ],
+                        [
+                            new CreatureLootInfo(ScavengerEntry, ScavengerEntry, 0, 0, 0),
+                            new CreatureLootInfo(DuskbatEntry, DuskbatEntry, 0, 0, 0),
+                        ]));
+
+                    host.WorldServices.GetRequiredService<CreatureWorldFeature>().Install(new CreatureContent(
+                        [
+                            new CreatureTemplate { Entry = ScavengerEntry, Name = "Young Scavenger", MinLevel = 1, MaxLevel = 2, DisplayIds = [49] },
+                            new CreatureTemplate { Entry = DuskbatEntry, Name = "Duskbat", MinLevel = 1, MaxLevel = 2, DisplayIds = [49] },
+                        ],
+                        [
+                            new CreatureSpawn { Guid = 910001, Entry = ScavengerEntry, MapId = player.MapId, X = player.X + 30f, Y = player.Y, Z = player.Z },
+                            new CreatureSpawn { Guid = 910002, Entry = DuskbatEntry, MapId = player.MapId, X = player.X + 40f, Y = player.Y, Z = player.Z },
+                        ],
+                        [], [], []));
+
+                    Assert.Equal(GmQuestAddResult.Added, feature.Services.GmAddQuest(player, feature.Services.Quests.Get(DamnedQuestId)!));
+                    return true;
                 });
+
+                return new ObjectiveTestHost(host, session, database);
             }
-            finally
+            catch
             {
-                QuestInteractionTestServices.Current.Value = null;
-            }
-
-            WorldSession session = await PlayerbotMovementControlTests.EnterAsync(host);
-            await host.WaitForWorldAsync(() => session.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "questgiver visible");
-
-            await host.OnWorldAsync(() =>
-            {
-                Player player = session.Player!;
-                player.Level = 3;
-                QuestNpcFeature feature = host.WorldServices.GetRequiredService<QuestNpcFeature>();
-
-                var damnedTemplate = new QuestTemplate
+                try
                 {
-                    Entry = DamnedQuestId,
-                    Method = 2,
-                    MinLevel = 1,
-                    QuestLevel = 2,
-                    Title = "The Damned",
-                    Details = "Collect Scavenger Paws and Duskbat Wings.",
-                    RequestItemsText = "Bring the paws and wings.",
-                    ReqItemId1 = ScavengerPawItem,
-                    ReqItemCount1 = 6,
-                    ReqItemId2 = DuskbatWingItem,
-                    ReqItemCount2 = 6,
-                };
+                    if (session is not null)
+                    {
+                        session.Kick();
+                        await session.ManagedClosed.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
 
-                feature.Services.ReplaceQuests(new QuestStore(new QuestContent(
-                    [damnedTemplate],
-                    [new CreatureQuestRelation { Id = QuestInteractionFixture.Entry, Quest = DamnedQuestId }],
-                    [new CreatureQuestRelation { Id = QuestInteractionFixture.Entry, Quest = DamnedQuestId }])));
-
-                host.WorldServices.GetRequiredService<GameObjectLootFeature>().ReplaceLootContent(new LootContent(
-                    [
-                        (LootTableKind.Creature, new LootStoreRow(ScavengerEntry, ScavengerPawItem, 80f, 0, 1, 1)),
-                        (LootTableKind.Creature, new LootStoreRow(DuskbatEntry, DuskbatWingItem, 80f, 0, 1, 1)),
-                    ],
-                    [
-                        new CreatureLootInfo(ScavengerEntry, ScavengerEntry, 0, 0, 0),
-                        new CreatureLootInfo(DuskbatEntry, DuskbatEntry, 0, 0, 0),
-                    ]));
-
-                host.WorldServices.GetRequiredService<CreatureWorldFeature>().Install(new CreatureContent(
-                    [
-                        new CreatureTemplate { Entry = ScavengerEntry, Name = "Young Scavenger", MinLevel = 1, MaxLevel = 2, DisplayIds = [49] },
-                        new CreatureTemplate { Entry = DuskbatEntry, Name = "Duskbat", MinLevel = 1, MaxLevel = 2, DisplayIds = [49] },
-                    ],
-                    [
-                        new CreatureSpawn { Guid = 910001, Entry = ScavengerEntry, MapId = player.MapId, X = player.X + 30f, Y = player.Y, Z = player.Z },
-                        new CreatureSpawn { Guid = 910002, Entry = DuskbatEntry, MapId = player.MapId, X = player.X + 40f, Y = player.Y, Z = player.Z },
-                    ],
-                    [], [], []));
-
-                Assert.Equal(GmQuestAddResult.Added, feature.Services.GmAddQuest(player, feature.Services.Quests.Get(DamnedQuestId)!));
-                return true;
-            });
-
-            return new ObjectiveTestHost(host, session);
+                    if (host is not null) await host.DisposeAsync();
+                }
+                catch (Exception)
+                {
+                    // keep the start failure; a cleanup fault here would hide it
+                }
+                finally { database.Dispose(); }
+                throw;
+            }
         }
 
         private sealed class ManualClock : IWorldFeature
@@ -389,9 +416,13 @@ public sealed class PlayerbotQuestObjectiveProgressFixTests
 
         public async ValueTask DisposeAsync()
         {
-            Session.Kick();
-            await Session.ManagedClosed;
-            await Host.DisposeAsync();
+            try
+            {
+                Session.Kick();
+                await Session.ManagedClosed;
+                await Host.DisposeAsync();
+            }
+            finally { _database.Dispose(); }
         }
     }
 }

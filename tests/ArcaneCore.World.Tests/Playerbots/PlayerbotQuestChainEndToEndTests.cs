@@ -14,6 +14,7 @@ using ArcaneCore.Kernel.Quests;
 using ArcaneCore.Kernel.Reputation;
 using ArcaneCore.Kernel.WorldData.Creatures;
 using ArcaneCore.Protocol;
+using ArcaneCore.TestSupport;
 using ArcaneCore.World.Net;
 using ArcaneCore.World.Npc;
 using ArcaneCore.World.Playerbots;
@@ -37,9 +38,9 @@ public sealed class PlayerbotQuestChainEndToEndTests
         Quest15Services.Current.Value = fixture;
         try
         {
-            string db = Path.Combine(Path.GetTempPath(), "arcane-chain80-" + Guid.NewGuid().ToString("N") + ".db");
+            using var database = new TempSqliteDatabase("arcane-chain80-");
             IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            { ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = "Data Source=" + db }).Build();
+            { ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = database.ConnectionString }).Build();
             await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
                 await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
             await using WorldTestHost host = WorldTestHost.Start(configureServices: services =>

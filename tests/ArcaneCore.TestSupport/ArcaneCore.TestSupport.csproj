@@ -18,6 +18,7 @@
   <ItemGroup>
     <!-- AllocationProbeTests drive the probe with stand-in runtime caches (an internal overload). -->
     <InternalsVisibleTo Include="ArcaneCore.Game.Tests" />
+    <InternalsVisibleTo Include="ArcaneCore.World.Tests" />
   </ItemGroup>
 
   <ItemGroup>

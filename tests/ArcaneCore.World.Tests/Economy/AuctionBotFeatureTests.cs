@@ -9,6 +9,7 @@ using ArcaneCore.Kernel.Characters;
 using ArcaneCore.Kernel.Configuration.Validation;
 using ArcaneCore.Kernel.Economy;
 using ArcaneCore.Kernel.Items;
+using ArcaneCore.TestSupport;
 using ArcaneCore.World.Economy;
 using ArcaneCore.World.Items;
 using ArcaneCore.World.Ops.Cli;
@@ -731,8 +732,8 @@ public sealed class AuctionBotFeatureTests
     [Fact]
     public async Task Item_overrides_round_trip_through_the_world_table()
     {
-        string path = Path.Combine(Path.GetTempPath(), $"arcanecore-ahbot-world-{Guid.NewGuid():N}.db");
-        var options = new DbContextOptionsBuilder<ArcaneCore.Data.Content.WorldDbContext>().UseSqlite($"Data Source={path};Pooling=False").Options;
+        using var database = new TempSqliteDatabase("arcanecore-ahbot-world-", pooling: false);
+        var options = new DbContextOptionsBuilder<ArcaneCore.Data.Content.WorldDbContext>().UseSqlite(database.ConnectionString).Options;
         try
         {
             await using (var db = new ArcaneCore.Data.Content.WorldDbContext(options))
@@ -752,7 +753,6 @@ public sealed class AuctionBotFeatureTests
         finally
         {
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-            File.Delete(path);
         }
     }
 
@@ -1127,13 +1127,13 @@ public sealed class AuctionBotFeatureTests
         public const uint PlayerItemGuid = 500;
         public const uint PlayerBuyout = 1000;
         public const uint PlayerDeposit = 50;
-        private readonly string _path;
+        private readonly TempSqliteDatabase _database;
         private readonly DbContextOptions<CharacterDbContext> _options;
         private readonly ServiceProvider _services;
 
-        private Fixture(string path, DbContextOptions<CharacterDbContext> options, ServiceProvider services, int sellerId, TimeProvider? clock, bool loadItems)
+        private Fixture(TempSqliteDatabase database, DbContextOptions<CharacterDbContext> options, ServiceProvider services, int sellerId, TimeProvider? clock, bool loadItems)
         {
-            _path = path;
+            _database = database;
             _options = options;
             _services = services;
             SellerId = sellerId;
@@ -1253,8 +1253,8 @@ public sealed class AuctionBotFeatureTests
             IItemTemplateSource? templateSource = null, bool loadItems = true, IAuctionBotItemStore? itemStore = null,
             ArcaneCore.World.Cluster.Social.RealmAuthorityLeaseKeeper? keeper = null, ArcaneCore.World.Characters.CharacterDirectory? directory = null)
         {
-            string path = Path.Combine(Path.GetTempPath(), $"arcanecore-ahbot-{Guid.NewGuid():N}.db");
-            var options = new DbContextOptionsBuilder<CharacterDbContext>().UseSqlite($"Data Source={path};Pooling=False").Options;
+            var database = new TempSqliteDatabase("arcanecore-ahbot-", pooling: false);
+            var options = new DbContextOptionsBuilder<CharacterDbContext>().UseSqlite(database.ConnectionString).Options;
             int sellerId;
             long now = (clock ?? TimeProvider.System).GetUtcNow().ToUnixTimeSeconds();
             await using (var db = new CharacterDbContext(options))
@@ -1339,7 +1339,7 @@ public sealed class AuctionBotFeatureTests
             services.AddSingleton<ItemsFeature>();
             services.AddSingleton(provider => new EconomyFeature(provider, provider.GetRequiredService<IServiceScopeFactory>(),
                 NullLogger<EconomyFeature>.Instance, clock));
-            return new Fixture(path, options, services.BuildServiceProvider(), sellerId, clock, loadItems);
+            return new Fixture(database, options, services.BuildServiceProvider(), sellerId, clock, loadItems);
         }
 
         public async ValueTask DisposeAsync()
@@ -1350,13 +1350,7 @@ public sealed class AuctionBotFeatureTests
             await _services.GetRequiredService<CharacterSaveQueue>().StopAsync();
             await _services.DisposeAsync();
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-            try
-            {
-                File.Delete(_path);
-            }
-            catch (IOException)
-            {
-            }
+            _database.Dispose();
         }
     }
 }

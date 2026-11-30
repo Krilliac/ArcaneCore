@@ -11,6 +11,7 @@ using ArcaneCore.Kernel.Economy;
 using ArcaneCore.Kernel.Items;
 using ArcaneCore.Kernel.WorldData.GameObjects;
 using ArcaneCore.Kernel.WorldData.Loot;
+using ArcaneCore.TestSupport;
 using ArcaneCore.World.Economy;
 using ArcaneCore.World.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -200,12 +201,12 @@ public sealed class AuctionBotGapTests
     {
         public const uint AuctionId = 1;
         private static readonly TimeSpan Budget = TimeSpan.FromSeconds(30);
-        private readonly string _path;
+        private readonly TempSqliteDatabase _database;
         private readonly ServiceProvider _services;
 
-        private BidFixture(string path, ServiceProvider services, int sellerId)
+        private BidFixture(TempSqliteDatabase database, ServiceProvider services, int sellerId)
         {
-            _path = path;
+            _database = database;
             _services = services;
             SellerId = sellerId;
             World = new WorldRuntime(new WorldRuntimeOptions { TickIntervalMs = 5, AutosaveIntervalMs = 0 },
@@ -226,8 +227,8 @@ public sealed class AuctionBotGapTests
 
         public static async Task<BidFixture> CreateAsync(uint botBid = 750)
         {
-            string path = Path.Combine(Path.GetTempPath(), $"arcanecore-ahbot-gap-{Guid.NewGuid():N}.db");
-            var options = new DbContextOptionsBuilder<CharacterDbContext>().UseSqlite($"Data Source={path};Pooling=False").Options;
+            var database = new TempSqliteDatabase("arcanecore-ahbot-gap-", pooling: false);
+            var options = new DbContextOptionsBuilder<CharacterDbContext>().UseSqlite(database.ConnectionString).Options;
             int sellerId;
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             await using (var db = new CharacterDbContext(options))
@@ -256,7 +257,7 @@ public sealed class AuctionBotGapTests
                 NullLogger<CharacterSaveQueue>.Instance));
             services.AddSingleton(provider => new EconomyFeature(provider, provider.GetRequiredService<IServiceScopeFactory>(),
                 NullLogger<EconomyFeature>.Instance, null));
-            return new BidFixture(path, services.BuildServiceProvider(), sellerId);
+            return new BidFixture(database, services.BuildServiceProvider(), sellerId);
         }
 
         public async ValueTask DisposeAsync()
@@ -266,13 +267,7 @@ public sealed class AuctionBotGapTests
             await _services.GetRequiredService<CharacterSaveQueue>().StopAsync();
             await _services.DisposeAsync();
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-            try
-            {
-                File.Delete(_path);
-            }
-            catch (IOException)
-            {
-            }
+            _database.Dispose();
         }
     }
 }

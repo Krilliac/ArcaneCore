@@ -9,6 +9,7 @@ using ArcaneCore.Kernel.Characters;
 using ArcaneCore.Kernel.Npc;
 using ArcaneCore.Game.Quests;
 using ArcaneCore.Protocol;
+using ArcaneCore.TestSupport;
 using ArcaneCore.World.Npc;
 using ArcaneCore.World.Net;
 using ArcaneCore.World.Handlers;
@@ -2038,10 +2039,13 @@ public sealed class PlayerbotQuestGoalsTests
     /// <summary>A world with the synthetic quest giver beside a managed player and a SQLite character database.</summary>
     private sealed class QuestHost : IAsyncDisposable
     {
-        private QuestHost(WorldTestHost host, WorldSession session)
+        private readonly TempSqliteDatabase _database;
+
+        private QuestHost(WorldTestHost host, WorldSession session, TempSqliteDatabase database)
         {
             Host = host;
             Session = session;
+            _database = database;
         }
 
         public WorldTestHost Host { get; }
@@ -2054,28 +2058,51 @@ public sealed class PlayerbotQuestGoalsTests
             Func<QuestInteractionFixture, IQuestContentStore>? quests = null, long? clockStartMs = null)
         {
             QuestInteractionFixture fixture = questFixture ?? new QuestInteractionFixture();
-            string databasePath = Path.Combine(Path.GetTempPath(), "arcane-playerbot-quest-" + Guid.NewGuid().ToString("N") + ".db");
-            IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = "Data Source=" + databasePath,
-            }).Build();
-            await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
-                await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
-            QuestInteractionTestServices.Current.Value = fixture;
-            WorldTestHost host;
+            TempSqliteDatabase database = new("arcane-playerbot-quest-");
+            WorldTestHost? host = null;
+            WorldSession? session = null;
             try
             {
-                host = WorldTestHost.Start(configureServices: services =>
+                IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    services.AddCharacterDatabase(configuration);
-                    if (manualClock) services.AddSingleton<IWorldFeature>(new ManualClock(clockStartMs));
-                    if (quests is not null) services.AddSingleton(quests(fixture));
-                });
+                    ["Database:Provider"] = "Sqlite", ["Database:ConnectionString"] = database.ConnectionString,
+                }).Build();
+                await using (ServiceProvider bootstrap = new ServiceCollection().AddLogging().AddCharacterDatabase(configuration).BuildServiceProvider())
+                    await bootstrap.GetRequiredService<CharacterDbInitializer>().InitializeAsync();
+                QuestInteractionTestServices.Current.Value = fixture;
+                try
+                {
+                    host = WorldTestHost.Start(configureServices: services =>
+                    {
+                        services.AddCharacterDatabase(configuration);
+                        if (manualClock) services.AddSingleton<IWorldFeature>(new ManualClock(clockStartMs));
+                        if (quests is not null) services.AddSingleton(quests(fixture));
+                    });
+                }
+                finally { QuestInteractionTestServices.Current.Value = null; }
+                session = await PlayerbotMovementControlTests.EnterAsync(host);
+                await host.WaitForWorldAsync(() => session.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "managed questgiver visibility");
+                return new QuestHost(host, session, database);
             }
-            finally { QuestInteractionTestServices.Current.Value = null; }
-            WorldSession session = await PlayerbotMovementControlTests.EnterAsync(host);
-            await host.WaitForWorldAsync(() => session.Player!.VisibleObjects.Contains(QuestInteractionFixture.Guid), "managed questgiver visibility");
-            return new QuestHost(host, session);
+            catch
+            {
+                try
+                {
+                    if (session is not null)
+                    {
+                        session.Kick();
+                        await session.ManagedClosed.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+
+                    if (host is not null) await host.DisposeAsync();
+                }
+                catch (Exception)
+                {
+                    // keep the start failure; a cleanup fault here would hide it
+                }
+                finally { database.Dispose(); }
+                throw;
+            }
         }
 
         private sealed class ManualClock(long? startAtMs) : IWorldFeature
@@ -2085,9 +2112,13 @@ public sealed class PlayerbotQuestGoalsTests
 
         public async ValueTask DisposeAsync()
         {
-            Session.Kick();
-            await Session.ManagedClosed;
-            await Host.DisposeAsync();
+            try
+            {
+                Session.Kick();
+                await Session.ManagedClosed;
+                await Host.DisposeAsync();
+            }
+            finally { _database.Dispose(); }
         }
     }
 }
